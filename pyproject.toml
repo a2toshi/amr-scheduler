@@ -1,0 +1,32 @@
+[project]
+name = "amr-scheduler"
+version = "0.1.0"
+description = "自然言語から AMR 走行シナリオの最適化スケジュールを生成する"
+readme = "README.md"
+requires-python = ">=3.12"
+license = { text = "MIT" }
+dependencies = [
+    "pyyaml>=6.0",   # 入力シナリオ (YAML/JSON) の読み込み。コア唯一の必須依存
+]
+
+[project.optional-dependencies]
+# CP-SAT 厳密ソルバ (既定は heuristic。小規模の参照解・下界検証用)。
+cpsat = ["ortools>=9.10"]
+# 自然言語 → シナリオ の LLM 翻訳層。プロバイダ非依存の薄い HTTP 経由。
+llm = ["httpx>=0.27"]
+# 開発 (テスト・lint)
+dev = ["pytest>=8.0"]
+
+[project.scripts]
+amr-sched = "amr_scheduler.cli:main"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/amr_scheduler"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
