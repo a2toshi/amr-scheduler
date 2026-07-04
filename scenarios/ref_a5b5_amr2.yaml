@@ -1,0 +1,68 @@
+name: ref_a5b5_amr2
+# a5b5 版. amrsched の workpiece_count=5 と対応 (adve.rs パッチ済)
+# 元データ: ref_a5b5_amr2.json (work_counts / 直値 amr_count・capacity を loader が読める形に整形)
+
+spots: [MS-A, MS-B, PS-A, PS-B, MC1-A, MC2-A, MC1-B, MC2-B, WM]
+depot: MS-A
+
+travel_mode: matrix
+travel:
+  - [MS-A, MS-B, 80]
+  - [MS-A, PS-A, 40]
+  - [MS-A, PS-B, 120]
+  - [MS-A, MC1-A, 20]
+  - [MS-A, MC2-A, 60]
+  - [MS-A, MC1-B, 20]
+  - [MS-A, MC2-B, 100]
+  - [MS-A, WM, 140]
+  - [MS-B, PS-A, 40]
+  - [MS-B, PS-B, 40]
+  - [MS-B, MC1-A, 100]
+  - [MS-B, MC2-A, 20]
+  - [MS-B, MC1-B, 60]
+  - [MS-B, MC2-B, 20]
+  - [MS-B, WM, 60]
+  - [PS-A, PS-B, 80]
+  - [PS-A, MC1-A, 60]
+  - [PS-A, MC2-A, 20]
+  - [PS-A, MC1-B, 20]
+  - [PS-A, MC2-B, 60]
+  - [PS-A, WM, 100]
+  - [PS-B, MC1-A, 140]
+  - [PS-B, MC2-A, 60]
+  - [PS-B, MC1-B, 100]
+  - [PS-B, MC2-B, 20]
+  - [PS-B, WM, 20]
+  - [MC1-A, MC2-A, 80]
+  - [MC1-A, MC1-B, 40]
+  - [MC1-A, MC2-B, 120]
+  - [MC1-A, WM, 160]
+  - [MC2-A, MC1-B, 40]
+  - [MC2-A, MC2-B, 40]
+  - [MC2-A, WM, 80]
+  - [MC1-B, MC2-B, 80]
+  - [MC1-B, WM, 120]
+  - [MC2-B, WM, 40]
+
+works:
+  - name: A
+    count: 5
+    stages:
+      - [MC1-A, 600]
+      - [MC2-A, 600]
+      - [WM, 40]
+    route_start: MS-A
+    route_end: PS-A
+  - name: B
+    count: 5
+    stages:
+      - [MC1-B, 600]
+      - [MC2-B, 600]
+      - [WM, 40]
+    route_start: MS-B
+    route_end: PS-B
+
+amr:
+  count: 2
+  capacity: 1
+handling_time: 180
