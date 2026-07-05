@@ -3,7 +3,8 @@
 AMRの走行シナリオを最適化し、全ワーク完了時刻を最小化するスケジューラ
 
 - **入力**: シナリオ（YAML/JSON、または自然言語）。契約は [docs/input_schema.md](docs/input_schema.md)。
-- **求解**: 既定は多スタート greedy ヒューリスティック。CP-SAT 厳密ソルバは任意 extra。
+- **求解**: 既定は構築（規則ポートフォリオ多スタート）と臨界チェーン局所探索を交互に回す
+  memetic ヒューリスティック。`--mode` で baseline / portfolio に切替可能。CP-SAT 厳密ソルバは任意 extra。
 - **検証**: ソルバ非依存の独立チェッカが、出た解だけを見て制約違反を再検算。
 - **出力**: スケジュール＋ SVG ガントチャート。
 
@@ -25,6 +26,9 @@ uv sync --extra dev     # + pytest
 # シナリオファイルを解いてガントを書き出す
 uv run amr-sched solve scenarios/hand_demo.yaml --gantt out.html
 
+# 探索戦略・時間予算・シードの指定
+uv run amr-sched solve scenarios/hand_demo.yaml --mode portfolio --time 5 --seed 1
+
 # 自然言語から (LLM extra が必要; 実装予定)
 uv run amr-sched from-text "AMR2台、A工程とB工程を各3個…" --gantt out.html
 ```
@@ -35,8 +39,11 @@ uv run amr-sched from-text "AMR2台、A工程とB工程を各3個…" --gantt ou
 src/amr_scheduler/
   scenario.py   … 入力データモデル + validate（CP-SAT 非依存）
   loader.py     … YAML/JSON → RoutingScenario（糖衣を吸収）
-  heuristic.py  … 既定エンジン（多スタート greedy）
+  heuristic.py  … 既定エンジン（イベント駆動構築 + baseline/portfolio/local_search）
+  search.py     … 順序デコーダ / 局所探索（local_search モードの実体）
   checker.py    … 独立チェッカ（解だけ見て検算）
+  metrics.py    … 解の品質指標（空走率・稼働率・待ち 等、内部/テスト用）
+  diagnostics.py … makespan の決定要因（クリティカルチェーン）分析、local_search の近傍選定に使用
   viz.py        … SVG/HTML ガント（標準ライブラリのみ）
   schema.py     … dataclass → JSON Schema 生成（LLM 構造化出力の契約）
   solver_cpsat.py … CP-SAT 厳密ソルバ（[cpsat] extra）

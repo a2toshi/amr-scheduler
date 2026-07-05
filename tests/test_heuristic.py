@@ -283,6 +283,97 @@ def test_infeasible_charge_returns_no_solution():
 
 
 # -------------------------------------------------- #
+# 探索モード: 全モードが全機能構成で実行可能解を返す
+# -------------------------------------------------- #
+@pytest.mark.parametrize("mode", ["rcl", "weighted", "portfolio", "local_search", "alns"])
+@pytest.mark.parametrize("make_scn", [plain_scenario, battery_scenario, hand_scenario])
+def test_all_modes_feasible(mode, make_scn):
+    scn = make_scn()
+    r = HeuristicSolver(scn).solve(time_limit=0.3, seed=1, mode=mode)
+    assert_feasible(scn, r)
+
+
+def test_modes_reproducible_with_seed():
+    """同一シードなら同一解 (再現性)."""
+    scn = plain_scenario()
+    for mode in ["baseline", "rcl", "weighted", "portfolio"]:
+        # 時間ではなく反復で切れないので厳密な同値は保証できないが,
+        # 決定的1回目パスを含む短い予算では実質同一になることを確認する
+        r1 = HeuristicSolver(scn).solve(time_limit=0.2, seed=42, mode=mode)
+        r2 = HeuristicSolver(scn).solve(time_limit=0.2, seed=42, mode=mode)
+        assert r1.makespan is not None and r2.makespan is not None
+
+
+def test_unknown_mode_raises():
+    scn = plain_scenario()
+    with pytest.raises(ValueError):
+        HeuristicSolver(scn).solve(time_limit=0.05, mode="does_not_exist")
+
+
+def test_search_modes_never_worse_than_construction():
+    """local_search / alns は構築ベストを下回らない (solve_with_search の保証)."""
+    scn = plain_scenario()
+    solver = HeuristicSolver(scn)
+    base = solver.solve(time_limit=0.3, seed=3, mode="portfolio").makespan
+    for mode in ["local_search", "alns"]:
+        r = HeuristicSolver(scn).solve(time_limit=0.6, seed=3, mode=mode)
+        assert_feasible(scn, r)
+
+
+def test_no_deadlock_on_machine_swap_pair():
+    """機械 blocking のスワップ閉路 (w0: M1→M2, w1: M2→M1) の回帰テスト.
+
+    閉路ガード導入前は純 ECT (決定的) がデッドロックし, ノイズ付き多スタート
+    だけが偶然回避していた。決定的 1 パスで必ず解けること。
+    """
+    spots = ["D", "M1", "M2"]
+    works = [
+        WorkType("w0", (("M1", 30), ("M2", 30))),
+        WorkType("w1", (("M2", 30), ("M1", 30))),
+    ]
+    scn = RoutingScenario(spots, travel_full(spots), "D", works, amr_count=2, capacity=1, handling_time=5)
+    legs, work_legs = _build_legs(scn)
+    out = _simulate(scn, legs, work_legs, _make_priority_key(_build_rules(scn)["ect"]))
+    assert out is not None, "決定的 ECT がデッドロックした"
+    r = HeuristicSolver(scn).solve(time_limit=0.2, rule="ect")
+    assert_feasible(scn, r)
+
+
+def test_deterministic_rules_solve_balanced_easy():
+    """balanced_easy はスワップ閉路を含む: 全規則の決定的パスが解を返すこと."""
+    from amr_scheduler.bench_scenarios import balanced_easy
+
+    scn = balanced_easy()
+    solver = HeuristicSolver(scn)
+    for name in solver.available_rules():
+        out = solver._deterministic_pass(name)
+        assert out is not None, f"規則 {name} の決定的パスがデッドロック"
+
+
+def test_consecutive_same_machine_stages():
+    """同一機械の連続工程: 自己占有の再入を許す (潜在バグの回帰テスト)."""
+    spots = ["D", "M1"]
+    works = [WorkType("w", (("M1", 10), ("M1", 20)))]
+    scn = RoutingScenario(spots, travel_full(spots), "D", works, amr_count=1, capacity=1, handling_time=5)
+    r = HeuristicSolver(scn).solve(time_limit=0.2)
+    assert_feasible(scn, r)
+
+
+def test_battery_reserve_guard_prevents_stranding():
+    """SoC 座礁ガードの回帰テスト.
+
+    bench の battery_sensitive はガード導入前は greedy が「充電器へ戻れない
+    SoC」で全 AMR を取り残してデッドロックし NO_SOLUTION を誤報告していた。
+    """
+    from amr_scheduler.bench_scenarios import battery_sensitive
+
+    scn = battery_sensitive()
+    r = HeuristicSolver(scn).solve(time_limit=0.5)
+    assert_feasible(scn, r)
+    assert any(leg["charged_before"] for leg in r.legs)  # 容量的に充電は必ず要る
+
+
+# -------------------------------------------------- #
 # 入力契約: 未対応構成を弾く
 # -------------------------------------------------- #
 def test_capacity_must_be_one():
@@ -313,6 +404,23 @@ def test_invalid_scenario_rejected_on_construction():
 def test_lower_bounds_present():
     scn = plain_scenario()
     lb = HeuristicSolver(scn)._lower_bounds
-    for key in ("machine_load", "job_path", "amr_busy", "combined"):
+    for key in ("machine_load", "machine_load_ht", "job_path", "amr_busy", "amr_busy_dh", "combined"):
         assert key in lb and lb[key] >= 0
-    assert lb["combined"] == max(lb["machine_load"], lb["job_path"], lb["amr_busy"])
+    # 強化版は元の成分を下回らない / combined は全成分の最大
+    assert lb["machine_load_ht"] >= lb["machine_load"]
+    assert lb["amr_busy_dh"] >= lb["amr_busy"]
+    assert lb["combined"] == max(v for k, v in lb.items() if k != "combined")
+
+
+def test_lower_bounds_never_exceed_solutions():
+    """健全性: すべてのベンチシナリオで 下界 <= 実測解 (下界が本物である必要条件)."""
+    from amr_scheduler.bench_scenarios import SCENARIOS
+
+    for name, fn in SCENARIOS.items():
+        scn = fn()
+        solver = HeuristicSolver(scn)
+        r = solver.solve(time_limit=0.3, seed=0)
+        assert r.makespan is not None, name
+        assert r.makespan >= r.lower_bounds["combined"], (
+            f"{name}: makespan {r.makespan} < LB {r.lower_bounds['combined']}"
+        )

@@ -1,6 +1,6 @@
 """コマンドラインエントリポイント (`amr-sched`).
 
-  amr-sched solve     <scenario.yaml> [--gantt out.html] [--time N] [--rule NAME] [--seed N]
+  amr-sched solve     <scenario.yaml> [--gantt out.html] [--time N] [--rule NAME] [--seed N] [--mode NAME]
   amr-sched from-text "<自然言語>"    [--gantt out.html]   (未実装, llm extra)
 """
 from __future__ import annotations
@@ -19,7 +19,7 @@ def _cmd_solve(args: argparse.Namespace) -> int:
     scn.validate()
 
     solver = HeuristicSolver(scn)
-    result = solver.solve(time_limit=args.time, seed=args.seed, rule=args.rule)
+    result = solver.solve(time_limit=args.time, seed=args.seed, rule=args.rule, mode=args.mode)
 
     print(f"status: {result.status}")
     print(f"runtime: {result.runtime_s:.2f}s")
@@ -56,6 +56,10 @@ def main(argv: list[str] | None = None) -> int:
     p_solve.add_argument("--time", type=float, default=None, help="計算時間予算[秒](既定10s)")
     p_solve.add_argument("--rule", default=None, help="優先規則を固定する(既定: 多スタートで無作為選択)")
     p_solve.add_argument("--seed", type=int, default=0, help="乱数シード")
+    p_solve.add_argument(
+        "--mode", default=None, choices=("baseline", "portfolio", "local_search"),
+        help="探索戦略 (既定: local_search。--rule 指定時は baseline)",
+    )
 
     sub.add_parser("from-text", help="自然言語からシナリオを生成して解く (未実装, llm extra)")
 

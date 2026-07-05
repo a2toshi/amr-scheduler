@@ -35,10 +35,45 @@ def _build_legs(scn: RoutingScenario) -> tuple[list[Leg], list[list[int]]]:
     return legs, work_legs
 
 
+def _min_deadheads(scn: RoutingScenario, legs: list[Leg]) -> list[int]:
+    """各レグの最小空走時間 (真の下界).
+
+    レグ j の直前, AMR は depot か他のいずれかのレグの降地にいる。バッテリー/
+    ハンド有効時は充電器/station 経由で積地に入る可能性もあるので, その経路長も
+    候補に含めた最小値をとる (経由の方が短い非ユークリッド行列でも下界を保つ)。
+    同一ワークの直前レグの降地 = このレグの積地 (距離 0) なので, 実質 seq=0 の
+    レグにだけ正の値が付く。
+    """
+    sources = {scn.depot} | {leg.drop for leg in legs}
+    vias = []
+    if scn.enable_battery and scn.charger is not None:
+        vias.append(scn.charger)
+    if scn.enable_hand_change and scn.hand_station is not None:
+        vias.append(scn.hand_station)
+
+    out: list[int] = []
+    for leg in legs:
+        best = min(scn.time(src, leg.pick) for src in sources)
+        for via in vias:
+            best = min(best, min(scn.time(src, via) for src in sources) + scn.time(via, leg.pick))
+        out.append(best)
+    return out
+
+
 def _analytic_lower_bounds(scn: RoutingScenario, legs: list[Leg], work_legs: list[list[int]]) -> dict[str, int]:
-    """解析的下界"""
+    """解析的下界. すべて「どの実行可能解でも下回れない」ことが証明できる量のみ.
+
+    - machine_load    : 機械毎の Σ(加工 + 2H) の最大 (占有は最短でも p+2H)
+    - machine_load_ht : machine_load に head (最速到達) と tail (残工程) を足した
+                        1 機械緩和 (r + Σp + q 型)
+    - job_path        : ワーク毎の直列長 (最小空走の先頭付き)
+    - amr_busy        : Σ(λ+2H) / m の切り上げ
+    - amr_busy_dh     : 各レグの最小空走を加えた Σ(λ+2H+dh_min) / m
+    - battery_amr     : 必要最低充電回数の充電時間を加味 (バッテリー有効時)
+    """
     H = scn.handling_time
     n_amr = scn.amr_count
+    dh_min = _min_deadheads(scn, legs)
 
     # machine_load: spot毎に(加工時間+2H)を集計して最大
     load: dict[str, int] = {}
@@ -47,18 +82,52 @@ def _analytic_lower_bounds(scn: RoutingScenario, legs: list[Leg], work_legs: lis
             load[spot] = load.get(spot, 0) + ptime + 2 * H
     machine_load = max(load.values()) if load else 0
 
-    # job_path: ワーク毎の直列長
+    # machine_load_ht: 各機械 m について min_j head_j + Σ_j (p_j + 2H) + min_j tail_j
+    #   head_j: ワーク j がその機械の占有を始めうる最早時刻
+    #           (先行レグ/工程を待ちゼロで直列にこなした場合; 占有開始 = 搬入dropoff - H)
+    #   tail_j: 占有終了 (= 搬出pickup + H) からワーク完了までの残り
+    machine_load_ht = 0
+    per_machine: dict[str, list[tuple[int, int]]] = {}  # spot -> [(head, tail)]
+    for w_idx, work in enumerate(scn.works):
+        lids = work_legs[w_idx]
+        # 前から: 到達最早 (最小空走 + レグ/工程の直列)
+        t = dh_min[lids[0]]
+        for s, (spot, ptime) in enumerate(work.stages):
+            t += legs[lids[s]].drive_time + 2 * H  # 搬入レグ完了 (dropoff)
+            head = t - H  # 占有開始 = dropoff - H
+            # 後ろ: 占有終了 (= 搬出pickup + H) から完了まで
+            tail = -H + sum(legs[lids[i]].drive_time + 2 * H for i in range(s + 1, len(lids)))
+            tail += sum(p for _, p in work.stages[s + 1:])
+            per_machine.setdefault(spot, []).append((head, tail))
+            t += ptime  # 加工完了
+    for spot, hts in per_machine.items():
+        total_occ = load[spot]  # Σ(p + 2H) = 最短占有の合計
+        lb = min(h for h, _ in hts) + total_occ + min(t for _, t in hts)
+        machine_load_ht = max(machine_load_ht, lb)
+
+    # job_path: ワーク毎の直列長 (先頭に最小空走を付ける)
     job_path = 0
     for w_idx, work in enumerate(scn.works):
         s = sum(p for _, p in work.stages)
         s += sum(legs[lid].drive_time + 2 * H for lid in work_legs[w_idx])
+        s += dh_min[work_legs[w_idx][0]]
         job_path = max(job_path, s)
 
     # amr_busy: 全レグの AMR 占有合計を m 台で割った切り上げ
     phi = sum(leg.drive_time + 2 * H for leg in legs)
     amr_busy = math.ceil(phi / n_amr) if n_amr > 0 else phi
 
-    components = {"machine_load": machine_load, "job_path": job_path, "amr_busy": amr_busy}
+    # amr_busy_dh: 各レグは走行前に最低 dh_min の空走を伴う
+    phi_dh = phi + sum(dh_min)
+    amr_busy_dh = math.ceil(phi_dh / n_amr) if n_amr > 0 else phi_dh
+
+    components = {
+        "machine_load": machine_load,
+        "machine_load_ht": machine_load_ht,
+        "job_path": job_path,
+        "amr_busy": amr_busy,
+        "amr_busy_dh": amr_busy_dh,
+    }
 
     # battery_amr: バッテリー有効時
     # 全レグの λ 合計を容量 C で割った切り上げが必要な最低充電回数の下界 min_charges
@@ -67,13 +136,11 @@ def _analytic_lower_bounds(scn: RoutingScenario, legs: list[Leg], work_legs: lis
         total_lam = sum(leg.drive_time for leg in legs)
         chargeable = max(0, total_lam - scn.battery_capacity * n_amr)
         min_charges = math.ceil(chargeable / scn.battery_capacity) if chargeable > 0 else 0
-        battery_amr = amr_busy + math.ceil(min_charges * scn.charge_time / n_amr)
+        battery_amr = amr_busy_dh + math.ceil(min_charges * scn.charge_time / n_amr)
         components["min_charges"] = min_charges
         components["battery_amr"] = battery_amr
 
-    combined = max(
-        components[k2] for k2 in ("machine_load", "job_path", "amr_busy", "battery_amr") if k2 in components
-    )
+    combined = max(v for k2, v in components.items() if k2 != "min_charges")
     components["combined"] = combined
     return components
 
@@ -113,6 +180,9 @@ class _Candidate:
 
 
 PriorityKey = Callable[[_Candidate], tuple]
+
+# 候補リストから1つを選ぶ規則. 優先規則 (min) / RCL 抽選 / 順序デコードを差し替える
+Chooser = Callable[[list[_Candidate]], _Candidate]
 
 
 # -------------------------------------------------- #
@@ -289,6 +359,7 @@ class _Simulator:
         self.ready_time = [0] * self.n_work  # 現レグの積地でモノが用意できる時刻
 
         self.machine_busy: dict[str, bool] = {}  # spot -> 現在ワークを保持中か
+        self.machine_occupant: dict[str, int] = {}  # spot -> 占有中のワーク id
         self.machine_free: dict[str, int] = {}  # spot -> 次の搬入を受け付けられる時刻
         self.charge_intervals: list[tuple[int, int]] = []  # 確定済み充電区間 (容量 k で管理)
 
@@ -302,9 +373,23 @@ class _Simulator:
         self.leg_charge_arrival: dict[int, int] = {}
         self.leg_changed_hand: dict[int, bool] = {}
         self.proc: dict[tuple[int, int], tuple[int, int]] = {}
+        self.commit_order: list[_Candidate] = []  # 確定した順の候補列 (順序デコーダ/局所探索用)
 
-    def run(self, priority_key: PriorityKey) -> Optional[tuple[int, list[dict], list[dict]]]:
-        """1レグずつ確定していく。デッドロックを検出したら None を返す。"""
+    def run(
+        self,
+        priority_key: Optional[PriorityKey] = None,
+        *,
+        chooser: Optional[Chooser] = None,
+    ) -> Optional[tuple[int, list[dict], list[dict]]]:
+        """1レグずつ確定していく。デッドロックを検出したら None を返す。
+
+        選択規則は priority_key (min で選ぶ) か chooser (候補リストから1つ選ぶ
+        一般形) のどちらかで与える。RCL 抽選や順序デコードは chooser を使う。
+        """
+        if chooser is None:
+            assert priority_key is not None, "priority_key か chooser のどちらかが必要"
+            key = priority_key
+            chooser = lambda cands: min(cands, key=key)  # noqa: E731
         scheduled = 0
         guard = 0
         while scheduled < self.total_legs:
@@ -316,7 +401,7 @@ class _Simulator:
             if not cands:
                 return None  # 候補なし = デッドロック (SoC 座礁含む)
 
-            best = min(cands, key=priority_key)
+            best = chooser(cands)
             self._commit(best)
             scheduled += 1
 
@@ -333,8 +418,10 @@ class _Simulator:
             lid = self.work_legs[w][seq]
             leg = self.legs[lid]
             is_arrival = seq < self.n_stages[w]  # 機械へ搬入するレグか (最終帰還レグは False)
-            if is_arrival and self.machine_busy.get(leg.drop, False):
-                continue  # 搬入先の機械が空くまでこのワークは進めない
+            if is_arrival and self.machine_busy.get(leg.drop, False) and self.machine_occupant.get(leg.drop) != w:
+                continue  # 搬入先の機械が空くまでこのワークは進めない (自分自身の占有は積込で外れるので可)
+            if is_arrival and self._creates_blocking_cycle(w, seq, leg.drop):
+                continue  # この搬入で機械間の待ち閉路 (恒久デッドロック) が完成するなら禁止
 
             for a in range(self.n_amr):
                 cur_loc = self.scn.depot if self.amr_first[a] else self.amr_loc[a]
@@ -344,6 +431,39 @@ class _Simulator:
                 else:
                     self._gen_battery(cands, w, seq, lid, leg, is_arrival, a, cur_loc, deadhead)
         return cands
+
+    def _next_target_machine(self, w: int, seq: int) -> Optional[str]:
+        """ワーク w がレグ seq を終えた後に「次に搬入する機械」(無ければ None).
+
+        レグ seq の次のレグ (seq+1) が搬入レグならその降地。最終帰還レグは
+        機械待ちが無く必ずスケジュール可能なので None。
+        """
+        nxt = seq + 1
+        return self.scn.works[w].stages[nxt][0] if nxt < self.n_stages[w] else None
+
+    def _creates_blocking_cycle(self, w: int, seq: int, m: str) -> bool:
+        """ワーク w が機械 m に入ったと仮定して待ち閉路の完成を検査する.
+
+        仮置きが無いモデルでは「占有ワークの次目的機械」を辿る閉路は恒久
+        デッドロック (閉路上の機械は永遠に空かない) なので, それを完成させる
+        搬入は禁止してよい (健全)。さらに閉路の無い状態では待ちグラフが DAG で
+        末端の機械は必ず空きに到達する = 常に進行可能なので, この禁止だけで
+        (バッテリー無効時は) デッドロックフリーが保証される (完全)。
+        """
+        seen = {m}
+        t = self._next_target_machine(w, seq)
+        if t == m:
+            return False  # 自己再入 (次工程が同じ機械): 自分の積込で解放されるので閉路ではない
+        while t is not None:
+            if t in seen:
+                return True  # 閉路完成
+            occ = self.machine_occupant.get(t)
+            if not self.machine_busy.get(t, False) or occ is None or occ == w:
+                # 空き機械に到達 (occ == w は「w が今いる機械」= この搬入の積込で解放される)
+                return False
+            seen.add(t)
+            t = self._next_target_machine(occ, self.work_ptr[occ] - 1)
+        return False  # 帰還レグ (機械待ちなし) に到達
 
     def _arrival_floor(self, pickup: int, leg: Leg, is_arrival: bool) -> int:
         """搬入レグの pickup 下限 (搬入先機械が次の搬入を受け付けられる時刻から逆算)."""
@@ -454,11 +574,22 @@ class _Simulator:
         cur_loc: str,
         deadhead: int,
     ) -> None:
-        """バッテリー有効時の候補: 直行 / 充電迂回 の最大2候補."""
-        soc = self.amr_soc[a]
+        """バッテリー有効時の候補: 直行 / 充電迂回 の最大2候補.
 
-        # 直行: 空走 + 積載走行を賄えるなら生成
-        if soc - deadhead - leg.drive_time >= 0:
+        SoC 座礁ガード: 降地で「充電器へ戻る余力 (reserve)」を残せない候補は
+        生成しない。これが無いと全 AMR が充電器に届かない SoC で取り残されて
+        デッドロックし, 実行可能なシナリオでも NO_SOLUTION を誤報告する。
+        ただし満充電から直前充電しても reserve を確保できないレグ (構造的に
+        片道となるレグ) は要求を 0 に緩め, 従来解ける入力は解けるままにする。
+        """
+        assert self.charger is not None  # battery=True では validate() で保証
+        soc = self.amr_soc[a]
+        reserve = self.scn.time(leg.drop, self.charger)
+        best_possible = self.C - self.scn.time(self.charger, leg.pick) - leg.drive_time
+        required_after = reserve if best_possible >= reserve else 0
+
+        # 直行: 空走 + 積載走行を賄い, かつ降地で reserve を残せるなら生成
+        if soc - deadhead - leg.drive_time >= required_after:
             cands.append(
                 self._build_candidate(
                     w,
@@ -477,13 +608,12 @@ class _Simulator:
 
         # 充電迂回: 始発レグ (満充電発) は対象外.
         if not self.amr_first[a]:
-            assert self.charger is not None  # battery=True では validate() で保証
             to_charger = self.scn.time(cur_loc, self.charger)
             if soc - to_charger < 0:
                 return  # 充電器まで届かない
             from_charger = self.scn.time(self.charger, leg.pick)
-            if self.C - from_charger - leg.drive_time < 0:
-                return  # 満充電でも 充電器→積地→荷降ろし を賄えない → 充電しても無意味 (負 SoC 候補を排除)
+            if self.C - from_charger - leg.drive_time < required_after:
+                return  # 満充電でも 充電器→積地→荷降ろし(+reserve) を賄えない
             earliest_arr = self.amr_free[a] + to_charger
             charge_start = _earliest_charger_slot(self.charge_intervals, earliest_arr, self.ct, self.k_chargers)
             cands.append(
@@ -507,6 +637,7 @@ class _Simulator:
     def _commit(self, best: _Candidate) -> None:
         """選ばれた候補で状態を前進させ, 出力用の記録を残す."""
         leg = self.legs[best.leg_id]
+        self.commit_order.append(best)
 
         self.leg_pick[best.leg_id] = best.pickup
         self.leg_drop[best.leg_id] = best.dropoff
@@ -531,20 +662,23 @@ class _Simulator:
                 self.charge_intervals.append((best.charge_start, best.charge_start + self.ct))
                 self.leg_charge_arrival[best.leg_id] = best.charge_start
 
+        # 解放 → 占有 の順に処理する (同一機械の連続工程 src == drop でも正しくなる)
+        if best.seq >= 1:
+            # 直前の機械 (stage seq-1) を積込完了時点で解放
+            src_spot = self.scn.works[best.work_id].stages[best.seq - 1][0]
+            self.machine_busy[src_spot] = False
+            self.machine_occupant.pop(src_spot, None)
+            self.machine_free[src_spot] = best.pickup + self.H
+
         if best.is_arrival:
             self.machine_busy[leg.drop] = True
+            self.machine_occupant[leg.drop] = best.work_id
             ptime = self.scn.works[best.work_id].stages[best.seq][1]
             pend = best.dropoff + ptime
             self.proc[(best.work_id, best.seq)] = (best.dropoff, pend)
             self.ready_time[best.work_id] = pend
         else:
             self.ready_time[best.work_id] = best.dropoff  # 最終帰還レグ完了
-
-        if best.seq >= 1:
-            # 直前の機械 (stage seq-1) を積込完了時点で解放
-            src_spot = self.scn.works[best.work_id].stages[best.seq - 1][0]
-            self.machine_busy[src_spot] = False
-            self.machine_free[src_spot] = best.pickup + self.H
 
         self.work_ptr[best.work_id] += 1
 
@@ -611,6 +745,8 @@ class HeuristicSolver:
         """利用可能な優先規則名の一覧."""
         return list(self._rules)
 
+    MODES = ("baseline", "rcl", "weighted", "portfolio", "local_search", "alns")
+
     def solve(
         self,
         *,
@@ -618,72 +754,44 @@ class HeuristicSolver:
         num_search_workers: int = 8,  # RoutingSolver とのインターフェース互換用. 未使用 (単一スレッド)
         log_search_progress: bool = False,
         seed: int = 0,
-        rule: Optional[str] = None,  # 単一の優先規則に固定する (None なら多スタートで無作為に選ぶ)
+        rule: Optional[str] = None,  # 単一の優先規則に固定する (None なら戦略が選ぶ)
+        mode: Optional[str] = None,  # 探索戦略 (MODES 参照). None は既定戦略に解決
     ) -> RoutingResult:
         del num_search_workers  # 互換性のためのみ受理
         if rule is not None and rule not in self._rules:
             raise ValueError(f"未知の優先規則 {rule!r} (利用可能: {sorted(self._rules)})")
+        if mode is None:
+            # 既定: ベンチ総合首位の memetic 構成。ただし rule 固定は多スタート系の
+            # 機能なので rule 指定時は baseline (規則固定多スタート) に解決する
+            mode = "baseline" if rule is not None else "local_search"
+        if mode not in self.MODES:
+            raise ValueError(f"未知の mode {mode!r} (利用可能: {self.MODES})")
         budget = time_limit if time_limit is not None else 10.0
-        rng = random.Random(seed)
-        rule_names = list(self._rules)
-        n_leg = len(self.legs)
-        n_work = len(self.scenario.works)
-        battery = self.scenario.enable_battery
-        hand_change = self.scenario.enable_hand_change
-
-        best_ms: Optional[int] = None
-        best_legs: Optional[list[dict]] = None
-        best_proc: Optional[list[dict]] = None
-        iters = 0
-
         t0 = time.perf_counter()
-        while time.perf_counter() - t0 < budget:
-            iters += 1
-            if iters == 1:
-                # 1 回目はノイズなしで決定的なベースライン (rule 指定が無ければ ECT)
-                chosen = rule if rule is not None else "ect"
-                weights = self._rules[chosen]
-                noise: dict[int, float] = {}
-                wbias: dict[int, float] = {}
-                charge_bias = 0.0
-                hand_bias = 0.0
-            else:
-                # 以降は優先規則を無作為に選び (rule 指定時は固定), 揺らぎを足して多スタート
-                chosen = rule if rule is not None else rng.choice(rule_names)
-                weights = self._rules[chosen]
-                scale = rng.choice([50, 150, 400, 800])
-                wscale = rng.choice([0, 100, 300])
-                noise = {lid: rng.uniform(-scale, scale) for lid in range(n_leg)}
-                wbias = {w: rng.uniform(-wscale, wscale) for w in range(n_work)}
-                # 充電積極性: 負なら早め充電を好む, 正なら直行を好む (両側を多スタートで試す)
-                charge_bias = rng.uniform(-1.0, 1.0) * self.scenario.charge_time if battery else 0.0
-                # ハンド交換忌避度: 正なら交換を伴う候補を後回しにする (交換の連鎖を減らす方向)
-                hand_bias = rng.uniform(-1.0, 1.0) * self.scenario.hand_change_time if hand_change else 0.0
 
-            key = _make_priority_key(weights, noise, wbias, charge_bias, hand_bias)
-            out = _simulate(self.scenario, self.legs, self.work_legs, key)
-            if out is None:
-                continue
-            ms, legs_out, proc_out = out
-            if best_ms is None or ms < best_ms:
-                best_ms, best_legs, best_proc = ms, legs_out, proc_out
+        if mode == "baseline":
+            best = self._run_multistart(budget, seed, rule, log_search_progress, t0)
+        elif mode == "rcl":
+            best = self._run_rcl(budget, seed, rule, log_search_progress, t0)
+        elif mode == "weighted":
+            best = self._run_weighted(budget, seed, log_search_progress, t0)
+        elif mode == "portfolio":
+            best = self._run_portfolio(budget, seed, log_search_progress, t0)
+        else:  # local_search / alns (search.py に委譲)
+            from .search import solve_with_search  # 遅延 import (循環回避)
 
-            if log_search_progress:
-                print(f"[heuristic] iter={iters} rule={chosen} makespan={ms} best={best_ms}")
+            best = solve_with_search(self, mode, budget, seed, log_search_progress, t0)
 
-        runtime = time.perf_counter() - t0
-        if best_ms is None:
+        return self._to_result(best, time.perf_counter() - t0)
+
+    # ---------------- 共通部品 ---------------- #
+    def _to_result(self, best: Optional[tuple[int, list[dict], list[dict]]], runtime: float) -> RoutingResult:
+        """探索結果 (makespan, legs, processes) から RoutingResult を組む."""
+        if best is None:
             return RoutingResult(
-                "NO_SOLUTION_FOUND",
-                None,
-                None,
-                None,
-                runtime,
-                lower_bounds=self._lower_bounds,
+                "NO_SOLUTION_FOUND", None, None, None, runtime, lower_bounds=self._lower_bounds
             )
-
-        assert best_legs is not None and best_proc is not None  # best_ms と同時に代入される不変条件
-
+        best_ms, best_legs, best_proc = best
         bound = float(self._lower_bounds["combined"])
         gap = (best_ms - bound) / max(1, abs(best_ms))
         return RoutingResult(
@@ -696,3 +804,242 @@ class HeuristicSolver:
             legs=best_legs,
             processes=best_proc,
         )
+
+    def _deterministic_pass(self, rule: str) -> Optional[tuple[int, list[dict], list[dict]]]:
+        """ノイズなしの決定的 1 パス. どのモードも最初にこれを走らせ anytime 性を確保する."""
+        key = _make_priority_key(self._rules[rule])
+        return _simulate(self.scenario, self.legs, self.work_legs, key)
+
+    # ---------------- mode="baseline": 従来のランダム多スタート ---------------- #
+    def _run_multistart(
+        self, budget: float, seed: int, rule: Optional[str], log: bool, t0: float
+    ) -> Optional[tuple[int, list[dict], list[dict]]]:
+        rng = random.Random(seed)
+        rule_names = list(self._rules)
+        n_leg = len(self.legs)
+        n_work = len(self.scenario.works)
+        battery = self.scenario.enable_battery
+        hand_change = self.scenario.enable_hand_change
+
+        best: Optional[tuple[int, list[dict], list[dict]]] = None
+        iters = 0
+        while time.perf_counter() - t0 < budget:
+            iters += 1
+            if iters == 1:
+                # 1 回目はノイズなしで決定的なベースライン (rule 指定が無ければ ECT)
+                chosen = rule if rule is not None else "ect"
+                out = self._deterministic_pass(chosen)
+            else:
+                # 以降は優先規則を無作為に選び (rule 指定時は固定), 揺らぎを足して多スタート
+                chosen = rule if rule is not None else rng.choice(rule_names)
+                weights = self._rules[chosen]
+                scale = rng.choice([50, 150, 400, 800])
+                wscale = rng.choice([0, 100, 300])
+                noise = {lid: rng.uniform(-scale, scale) for lid in range(n_leg)}
+                wbias = {w: rng.uniform(-wscale, wscale) for w in range(n_work)}
+                # 充電積極性: 負なら早め充電を好む, 正なら直行を好む (両側を多スタートで試す)
+                charge_bias = rng.uniform(-1.0, 1.0) * self.scenario.charge_time if battery else 0.0
+                # ハンド交換忌避度: 正なら交換を伴う候補を後回しにする (交換の連鎖を減らす方向)
+                hand_bias = rng.uniform(-1.0, 1.0) * self.scenario.hand_change_time if hand_change else 0.0
+                key = _make_priority_key(weights, noise, wbias, charge_bias, hand_bias)
+                out = _simulate(self.scenario, self.legs, self.work_legs, key)
+            if out is None:
+                continue
+            if best is None or out[0] < best[0]:
+                best = out
+            if log:
+                print(f"[heuristic] iter={iters} rule={chosen} makespan={out[0]} best={best[0]}")
+        return best
+
+    # ---------------- mode="rcl": GRASP 型 (制限候補リスト抽選) ---------------- #
+    def _run_rcl(
+        self, budget: float, seed: int, rule: Optional[str], log: bool, t0: float
+    ) -> Optional[tuple[int, list[dict], list[dict]]]:
+        """各ステップでスコア上位 α 帯 (RCL) から無作為に選ぶ GRASP 型多スタート.
+
+        baseline のノイズ (レグ毎の固定バイアス) と違い, ステップ毎の抽選なので
+        「その場では僅差だが後で効く」候補を拾いやすい。
+        """
+        rng = random.Random(seed)
+        rule_names = list(self._rules)
+        best: Optional[tuple[int, list[dict], list[dict]]] = None
+        iters = 0
+        while time.perf_counter() - t0 < budget:
+            iters += 1
+            if iters == 1:
+                out = self._deterministic_pass(rule or "ect")
+            else:
+                chosen = rule if rule is not None else rng.choice(rule_names)
+                weights = self._rules[chosen]
+                alpha = rng.choice([0.05, 0.1, 0.2, 0.35])
+
+                def chooser(cands: list[_Candidate]) -> _Candidate:
+                    scores = [_score(c, weights) for c in cands]
+                    lo, hi = min(scores), max(scores)
+                    thr = lo + alpha * (hi - lo)
+                    pool = [c for c, s in zip(cands, scores) if s <= thr]
+                    return pool[rng.randrange(len(pool))]
+
+                out = _Simulator(self.scenario, self.legs, self.work_legs).run(chooser=chooser)
+            if out is None:
+                continue
+            if best is None or out[0] < best[0]:
+                best = out
+            if log:
+                print(f"[heuristic:rcl] iter={iters} makespan={out[0]} best={best[0]}")
+        return best
+
+    # ---------------- mode="weighted": 重みベクトル探索 ---------------- #
+    def _sample_weights(self, rng: random.Random) -> PriorityWeights:
+        """重み空間からの無作為サンプル (時間スケールは H / ct / hct で揃える)."""
+        H = self.scenario.handling_time or 1
+        scn = self.scenario
+        return PriorityWeights(
+            dropoff=1.0,
+            deadhead=rng.choice([0.0, 0.3, 0.6, 1.0, 1.5]),
+            wait_for_work=rng.choice([0.0, 0.3, 0.7]),
+            wait_for_machine=rng.choice([0.0, 0.5, 1.0]),
+            remaining_work=-rng.choice([0.0, 0.2, 0.5, 0.9]),
+            target_machine_load=-rng.choice([0.0, 0.2, 0.5]),
+            frees_machine=-rng.choice([0.0, 1.0, 2.0, 4.0]) * H,
+            charge_penalty=rng.uniform(-1.0, 1.0) * scn.charge_time if scn.enable_battery else 0.0,
+            hand_penalty=rng.uniform(-0.5, 1.5) * scn.hand_change_time if scn.enable_hand_change else 0.0,
+        )
+
+    def _perturb_weights(self, w: PriorityWeights, rng: random.Random) -> PriorityWeights:
+        """現職重みの近傍サンプル ((1+1)-ES 風の摂動)."""
+
+        def jitter(v: float, span: float) -> float:
+            return v + rng.uniform(-span, span)
+
+        H = self.scenario.handling_time or 1
+        return PriorityWeights(
+            dropoff=1.0,
+            deadhead=max(0.0, jitter(w.deadhead, 0.3)),
+            wait_for_work=max(0.0, jitter(w.wait_for_work, 0.2)),
+            wait_for_machine=max(0.0, jitter(w.wait_for_machine, 0.3)),
+            remaining_work=min(0.0, jitter(w.remaining_work, 0.2)),
+            target_machine_load=min(0.0, jitter(w.target_machine_load, 0.15)),
+            frees_machine=min(0.0, jitter(w.frees_machine, H)),
+            charge_penalty=jitter(w.charge_penalty, 0.3 * (self.scenario.charge_time or 1)),
+            hand_penalty=jitter(w.hand_penalty, 0.3 * (self.scenario.hand_change_time or 1)),
+        )
+
+    def _run_weighted(
+        self, budget: float, seed: int, log: bool, t0: float
+    ) -> Optional[tuple[int, list[dict], list[dict]]]:
+        """合成優先規則の重みベクトルを探索する (評価 = ノイズなし決定的 1 パス).
+
+        半分は空間からの再サンプル, 半分は現職最良重みの摂動 (exploit)。
+        """
+        rng = random.Random(seed)
+        best: Optional[tuple[int, list[dict], list[dict]]] = None
+        best_w: Optional[PriorityWeights] = None
+        iters = 0
+        while time.perf_counter() - t0 < budget:
+            iters += 1
+            if iters == 1:
+                w = self._rules["ect"]
+            elif best_w is None or rng.random() < 0.5:
+                w = self._sample_weights(rng)
+            else:
+                w = self._perturb_weights(best_w, rng)
+            out = _simulate(self.scenario, self.legs, self.work_legs, _make_priority_key(w))
+            if out is None:
+                continue
+            if best is None or out[0] < best[0]:
+                best = out
+                best_w = w
+            if log:
+                print(f"[heuristic:weighted] iter={iters} makespan={out[0]} best={best[0]}")
+        return best
+
+    # ---------------- mode="portfolio": 規則総当たり + 適応的多スタート ---------------- #
+    def _run_portfolio(
+        self, budget: float, seed: int, log: bool, t0: float
+    ) -> Optional[tuple[int, list[dict], list[dict]]]:
+        """フェーズA: 全規則の決定的パスを総当たり。フェーズB: 成績に応じて
+        規則を選び (適応的重み), baseline 型ノイズ / RCL 抽選 / 重み摂動を混ぜて多スタート。
+        """
+        rng = random.Random(seed)
+        rule_names = list(self._rules)
+        best: Optional[tuple[int, list[dict], list[dict]]] = None
+        n_leg = len(self.legs)
+        n_work = len(self.scenario.works)
+        scn = self.scenario
+
+        # --- フェーズA: 決定的総当たり (規則ポートフォリオの並列実行相当) ---
+        rule_ms: dict[str, float] = {}
+        for name in rule_names:
+            if time.perf_counter() - t0 >= budget:
+                break
+            out = self._deterministic_pass(name)
+            if out is None:
+                rule_ms[name] = float("inf")
+                continue
+            rule_ms[name] = out[0]
+            if best is None or out[0] < best[0]:
+                best = out
+            if log:
+                print(f"[heuristic:portfolio] ruleA={name} makespan={out[0]}")
+
+        # --- フェーズB: 適応的多スタート (規則の当たりに比例して選択確率を更新) ---
+        w_rule = {name: 1.0 for name in rule_names}
+        if rule_ms:
+            lo = min(rule_ms.values())
+            for name, ms in rule_ms.items():
+                if ms == lo:
+                    w_rule[name] += 2.0  # フェーズAの勝者を初期優遇
+                elif ms != float("inf") and ms <= lo * 1.02:
+                    w_rule[name] += 1.0
+        while time.perf_counter() - t0 < budget:
+            names = list(w_rule)
+            total = sum(w_rule.values())
+            r = rng.uniform(0, total)
+            acc = 0.0
+            chosen = names[-1]
+            for name in names:
+                acc += w_rule[name]
+                if r <= acc:
+                    chosen = name
+                    break
+            weights = self._rules[chosen]
+
+            style = rng.random()
+            if style < 0.35:  # baseline 型ノイズ
+                scale = rng.choice([50, 150, 400, 800])
+                noise = {lid: rng.uniform(-scale, scale) for lid in range(n_leg)}
+                wscale = rng.choice([0, 100, 300])
+                wbias = {w: rng.uniform(-wscale, wscale) for w in range(n_work)}
+                charge_bias = rng.uniform(-1.0, 1.0) * scn.charge_time if scn.enable_battery else 0.0
+                hand_bias = rng.uniform(-1.0, 1.0) * scn.hand_change_time if scn.enable_hand_change else 0.0
+                key = _make_priority_key(weights, noise, wbias, charge_bias, hand_bias)
+                out = _simulate(scn, self.legs, self.work_legs, key)
+            elif style < 0.65:  # RCL 抽選
+                alpha = rng.choice([0.05, 0.1, 0.2, 0.35])
+
+                def chooser(cands: list[_Candidate]) -> _Candidate:
+                    scores = [_score(c, weights) for c in cands]
+                    lo_s, hi_s = min(scores), max(scores)
+                    thr = lo_s + alpha * (hi_s - lo_s)
+                    pool = [c for c, s in zip(cands, scores) if s <= thr]
+                    return pool[rng.randrange(len(pool))]
+
+                out = _Simulator(scn, self.legs, self.work_legs).run(chooser=chooser)
+            elif style < 0.85:  # weighted 型: 重み空間からの全サンプル (決定的評価)
+                key = _make_priority_key(self._sample_weights(rng))
+                out = _simulate(scn, self.legs, self.work_legs, key)
+            else:  # 選択規則の重み摂動
+                key = _make_priority_key(self._perturb_weights(weights, rng))
+                out = _simulate(scn, self.legs, self.work_legs, key)
+
+            if out is None:
+                continue
+            if best is None or out[0] < best[0]:
+                best = out
+                w_rule[chosen] += 3.0  # 新記録: 大きく加点
+            elif out[0] <= best[0] * 1.02:
+                w_rule[chosen] += 0.5  # ニアベスト: 小さく加点
+            if log:
+                print(f"[heuristic:portfolio] ruleB={chosen} makespan={out[0]} best={best[0]}")
+        return best
